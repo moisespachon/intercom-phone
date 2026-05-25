@@ -1,0 +1,50 @@
+{
+  "expo": {
+    "name": "Intercom",
+    "slug": "intercom-phones",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "splash": {
+      "resizeMode": "contain",
+      "backgroundColor": "#0f0f0f"
+    },
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.intercom.phones",
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "Intercom necesita el micrófono para las llamadas de voz.",
+        "NSCameraUsageDescription": "Intercom puede usar la cámara para video (opcional)."
+      }
+    },
+    "android": {
+      "package": "com.intercom.phones",
+      "permissions": [
+        "RECORD_AUDIO",
+        "CAMERA",
+        "MODIFY_AUDIO_SETTINGS",
+        "BLUETOOTH",
+        "BLUETOOTH_CONNECT"
+      ],
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0f0f0f"
+      }
+    },
+    "plugins": [
+      [
+        "react-native-webrtc",
+        {
+          "cameraPermission": "Intercom puede usar la cámara (opcional).",
+          "microphonePermission": "Intercom necesita el micrófono para llamadas de voz."
+        }
+      ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "intercom-phones"
+      }
+    }
+  }
+}
