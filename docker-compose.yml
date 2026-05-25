@@ -1,0 +1,40 @@
+version: '3.9'
+
+services:
+  # ── Servidor de señalización WebRTC ─────────────────────────────────────────
+  signaling:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: intercom-signaling
+    ports:
+      - '3001:3001'
+    environment:
+      - NODE_ENV=development
+      - PORT=3001
+    restart: unless-stopped
+    networks:
+      - intercom-net
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://localhost:3001/health']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ── Servidor TURN (para atravesar NAT en redes móviles) ──────────────────────
+  turn:
+    image: coturn/coturn:latest
+    container_name: intercom-turn
+    network_mode: host          # TURN necesita acceso directo a la red
+    volumes:
+      - ./coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - turn-logs:/var/log/coturn
+    command: '-c /etc/coturn/turnserver.conf'
+    restart: unless-stopped
+
+networks:
+  intercom-net:
+    driver: bridge
+
+volumes:
+  turn-logs:

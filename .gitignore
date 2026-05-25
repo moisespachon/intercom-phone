@@ -1,0 +1,22 @@
+# Node
+node_modules/
+npm-debug.log*
+yarn-error.log*
+.yarn/
+
+# Env
+.env
+.env.local
+.env.*.local
+
+# Expo / React Native
+app/.expo/
+app/dist/
+app/build/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+*.log
