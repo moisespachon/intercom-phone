@@ -32,15 +32,6 @@
         "backgroundColor": "#0f0f0f"
       }
     },
-    "plugins": [
-      [
-        "react-native-webrtc",
-        {
-          "cameraPermission": "Intercom puede usar la cámara (opcional).",
-          "microphonePermission": "Intercom necesita el micrófono para llamadas de voz."
-        }
-      ]
-    ],
     "extra": {
       "eas": {
         "projectId": "intercom-phones"
