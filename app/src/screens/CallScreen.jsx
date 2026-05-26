@@ -11,6 +11,7 @@ import {
   Alert,
   Clipboard,
   Vibration,
+  AppState,
 } from 'react-native';
 import { RTCView } from 'react-native-webrtc';
 import {
@@ -27,15 +28,40 @@ import {
   setWebRTCHandlers,
   setMuted,
   endCall,
-  getLocalStream,
 } from '../services/webrtc';
+import { setupReconnect, clearReconnect } from '../services/reconnect';
 
 // ── Estados de la llamada ─────────────────────────────────────────────────────
 const CALL_STATE = {
-  WAITING: 'waiting',       // Esperando que el otro se una
-  CONNECTING: 'connecting', // Señalización en progreso
-  CONNECTED: 'connected',   // Audio activo
-  ENDED: 'ended',           // Llamada terminada
+  WAITING: 'waiting',
+  CONNECTING: 'connecting',
+  CONNECTED: 'connected',
+  RECONNECTING: 'reconnecting',
+  ENDED: 'ended',
+};
+
+// ── Configuración del estado ──────────────────────────────────────────────────
+const STATE_CONFIG = {
+  [CALL_STATE.WAITING]: {
+    emoji: '📡',
+    title: 'Sala creada',
+    color: '#4ade80',
+  },
+  [CALL_STATE.CONNECTING]: {
+    emoji: '🔄',
+    title: 'Conectando...',
+    color: '#facc15',
+  },
+  [CALL_STATE.CONNECTED]: {
+    emoji: '🎧',
+    title: 'En llamada',
+    color: '#4ade80',
+  },
+  [CALL_STATE.RECONNECTING]: {
+    emoji: '📶',
+    title: 'Reconectando...',
+    color: '#f97316',
+  },
 };
 
 export default function CallScreen({ route, navigation }) {
@@ -50,86 +76,103 @@ export default function CallScreen({ route, navigation }) {
   const [chatInput, setChatInput] = useState('');
   const [peerName, setPeerName] = useState('');
   const [remoteStream, setRemoteStream] = useState(null);
-  const [connectionInfo, setConnectionInfo] = useState('');
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [callDuration, setCallDuration] = useState(0);
 
   const chatRef = useRef(null);
-  const socketRef = useRef(null);
+  const callTimerRef = useRef(null);
+  const appStateRef = useRef(AppState.currentState);
 
-  // ── Setup al montar ───────────────────────────────────────────────────────────
+  // ── Formatea segundos a MM:SS ─────────────────────────────────────────────
+  function formatDuration(secs) {
+    const m = Math.floor(secs / 60).toString().padStart(2, '0');
+    const s = (secs % 60).toString().padStart(2, '0');
+    return `${m}:${s}`;
+  }
+
+  // ── Setup al montar ───────────────────────────────────────────────────────
   useEffect(() => {
     const socket = getSocket();
-    socketRef.current = socket;
 
-    // Handlers WebRTC
+    // ── Handlers WebRTC ───────────────────────────────────────────────────────
     setWebRTCHandlers({
       onRemoteStream: (stream) => {
         setRemoteStream(stream);
         setCallState(CALL_STATE.CONNECTED);
-        console.log('[call] stream remoto activo');
+        // Iniciar contador de duración
+        callTimerRef.current = setInterval(() => {
+          setCallDuration((d) => d + 1);
+        }, 1000);
       },
       onConnectionStateChange: (state) => {
-        if (state === 'failed' || state === 'disconnected') {
-          setConnectionInfo('⚠️ Conexión inestable...');
+        if (state === 'disconnected' || state === 'failed') {
+          setCallState(CALL_STATE.RECONNECTING);
         } else if (state === 'connected') {
-          setConnectionInfo('');
+          setCallState(CALL_STATE.CONNECTED);
         }
-      },
-      onIceStateChange: (state) => {
-        if (state === 'checking') setConnectionInfo('🔄 Conectando...');
-        if (state === 'connected') setConnectionInfo('');
-        if (state === 'failed') setConnectionInfo('❌ No se pudo conectar');
       },
     });
 
-    // ── El otro se unió → si soy el creador, inicio la llamada ─────────────────
+    // ── Reconexión automática ─────────────────────────────────────────────────
+    setupReconnect({
+      roomCode,
+      userName,
+      isCreator,
+      onStateChange: (state) => {
+        if (state === 'reconnecting') setCallState(CALL_STATE.RECONNECTING);
+        if (state === 'reconnected') setCallState(CALL_STATE.CONNECTING);
+        if (state === 'failed') {
+          Alert.alert(
+            'Sin conexión',
+            'No se pudo reconectar. Revisa tu señal de datos.',
+            [{ text: 'Salir', onPress: () => doHangUp() }]
+          );
+        }
+      },
+    });
+
+    // ── Señalización WebRTC ───────────────────────────────────────────────────
     socket.on('peer-joined', async ({ name }) => {
       setPeerName(name);
       setCallState(CALL_STATE.CONNECTING);
       if (isCreator) {
-        console.log('[call] peer se unió, iniciando offer...');
         await startCall(roomCode);
       }
     });
 
-    // ── Recibí un offer → respondo con answer ───────────────────────────────────
     socket.on('webrtc-offer', async ({ offer }) => {
-      console.log('[call] offer recibido');
       await handleOffer(roomCode, offer);
     });
 
-    // ── Recibí answer → conexión establecida ────────────────────────────────────
     socket.on('webrtc-answer', async ({ answer }) => {
-      console.log('[call] answer recibido');
       await handleAnswer(answer);
     });
 
-    // ── ICE candidate del peer ──────────────────────────────────────────────────
     socket.on('webrtc-ice-candidate', async ({ candidate }) => {
       await handleIceCandidate(candidate);
     });
 
-    // ── Mensaje de chat ─────────────────────────────────────────────────────────
+    // ── Chat ──────────────────────────────────────────────────────────────────
     socket.on('chat-message', (msg) => {
-      Vibration.vibrate(100);
+      Vibration.vibrate([0, 80, 60, 80]); // doble vibración suave
       setMessages((prev) => [...prev, { ...msg, isMe: false }]);
+      if (!showChat) setUnreadCount((n) => n + 1);
     });
 
-    // ── El otro colgó ───────────────────────────────────────────────────────────
-    socket.on('call-ended', () => {
-      handleCallEnded('Tu pareja terminó la llamada.');
-    });
+    // ── Fin de llamada ────────────────────────────────────────────────────────
+    socket.on('call-ended', () => callEndedByPeer());
+    socket.on('peer-disconnected', () => callEndedByPeer());
 
-    // ── El otro se desconectó ───────────────────────────────────────────────────
-    socket.on('peer-disconnected', () => {
-      handleCallEnded('Tu pareja se desconectó.');
+    // ── AppState: vuelve al frente después de background ─────────────────────
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (
+        appStateRef.current.match(/inactive|background/) &&
+        nextState === 'active'
+      ) {
+        console.log('[app] volvió al frente');
+      }
+      appStateRef.current = nextState;
     });
-
-    // Si no soy el creador, ya llegué a una sala con alguien esperando
-    // La llamada se inicia cuando el peer-joined llega al creador
-    if (!isCreator) {
-      // El creador recibirá el evento peer-joined y mandará el offer
-      setCallState(CALL_STATE.CONNECTING);
-    }
 
     return () => {
       socket.off('peer-joined');
@@ -139,20 +182,33 @@ export default function CallScreen({ route, navigation }) {
       socket.off('chat-message');
       socket.off('call-ended');
       socket.off('peer-disconnected');
+      clearReconnect();
+      clearInterval(callTimerRef.current);
+      appStateSub.remove();
     };
   }, []);
 
-  // ── Colgar ────────────────────────────────────────────────────────────────────
-  const hangUp = useCallback(() => {
+  // ── Limpiar unread cuando se abre el chat ─────────────────────────────────
+  useEffect(() => {
+    if (showChat) setUnreadCount(0);
+  }, [showChat]);
+
+  // ── Colgar (iniciado por mí) ──────────────────────────────────────────────
+  const doHangUp = useCallback(() => {
+    clearInterval(callTimerRef.current);
+    clearReconnect();
     sendCallEnd(roomCode);
     endCall();
     disconnectSocket();
     navigation.replace('Home');
   }, [roomCode, navigation]);
 
-  function handleCallEnded(message) {
+  // ── Llamada terminada por el otro ─────────────────────────────────────────
+  function callEndedByPeer() {
+    clearInterval(callTimerRef.current);
+    clearReconnect();
     endCall();
-    Alert.alert('Llamada terminada', message, [
+    Alert.alert('Llamada terminada', 'Tu pareja colgó la llamada.', [
       {
         text: 'OK',
         onPress: () => {
@@ -163,18 +219,17 @@ export default function CallScreen({ route, navigation }) {
     ]);
   }
 
-  // ── Mute ──────────────────────────────────────────────────────────────────────
+  // ── Mute ──────────────────────────────────────────────────────────────────
   function toggleMute() {
     const next = !isMuted;
     setIsMuted(next);
     setMuted(next);
   }
 
-  // ── Chat ──────────────────────────────────────────────────────────────────────
+  // ── Enviar mensaje de chat ────────────────────────────────────────────────
   function sendMessage() {
     const msg = chatInput.trim();
     if (!msg) return;
-
     const payload = {
       id: Date.now().toString(),
       message: msg,
@@ -182,81 +237,82 @@ export default function CallScreen({ route, navigation }) {
       timestamp: new Date().toISOString(),
       isMe: true,
     };
-
     setMessages((prev) => [...prev, payload]);
     sendChatMessage(roomCode, msg, userName);
     setChatInput('');
+    setTimeout(() => chatRef.current?.scrollToEnd(), 100);
   }
 
-  // ── Copiar código de sala ─────────────────────────────────────────────────────
-  function copyRoomCode() {
+  function copyCode() {
     Clipboard.setString(roomCode);
-    Alert.alert('✅ Copiado', `Código "${roomCode}" copiado al portapapeles.`);
+    Alert.alert('✅ Copiado', `Código "${roomCode}" copiado.`);
   }
 
-  // ── Renderizado ───────────────────────────────────────────────────────────────
+  const stateInfo = STATE_CONFIG[callState] ?? STATE_CONFIG[CALL_STATE.CONNECTING];
+
+  // ── Render ────────────────────────────────────────────────────────────────
   return (
     <KeyboardAvoidingView
       style={styles.container}
       behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
-      {/* Header */}
+      {/* ── HEADER ─────────────────────────────────────────────────────────── */}
       <View style={styles.header}>
-        <TouchableOpacity onPress={copyRoomCode}>
+        <TouchableOpacity onPress={copyCode}>
           <Text style={styles.roomCode}>🔑 {roomCode}</Text>
         </TouchableOpacity>
         <Text style={styles.peerName}>
-          {peerName ? `📞 ${peerName}` : '⏳ Esperando pareja...'}
+          {peerName ? `👤 ${peerName}` : '⏳ Esperando pareja...'}
         </Text>
-        {connectionInfo ? (
-          <Text style={styles.connectionInfo}>{connectionInfo}</Text>
-        ) : null}
+        {callState === CALL_STATE.CONNECTED && (
+          <Text style={styles.duration}>🕐 {formatDuration(callDuration)}</Text>
+        )}
       </View>
 
-      {/* Estado de la llamada */}
+      {/* ── ESTADO CENTRAL ─────────────────────────────────────────────────── */}
       <View style={styles.callVisual}>
+        <Text style={styles.stateEmoji}>{stateInfo.emoji}</Text>
+        <Text style={[styles.stateTitle, { color: stateInfo.color }]}>
+          {stateInfo.title}
+        </Text>
+
         {callState === CALL_STATE.WAITING && (
-          <View style={styles.statusBox}>
-            <Text style={styles.statusEmoji}>📡</Text>
-            <Text style={styles.statusTitle}>Sala creada</Text>
-            <Text style={styles.statusSub}>
+          <>
+            <Text style={styles.stateSub}>
               Comparte el código{' '}
               <Text style={styles.codeHighlight}>{roomCode}</Text>
-              {'\n'}con tu pareja para que se una
+              {'\n'}con tu pareja
             </Text>
-            <TouchableOpacity style={styles.copyBtn} onPress={copyRoomCode}>
-              <Text style={styles.copyBtnText}>Copiar código</Text>
+            <TouchableOpacity style={styles.copyBtn} onPress={copyCode}>
+              <Text style={styles.copyBtnText}>📋 Copiar código</Text>
             </TouchableOpacity>
-          </View>
+          </>
         )}
 
         {callState === CALL_STATE.CONNECTING && (
-          <View style={styles.statusBox}>
-            <Text style={styles.statusEmoji}>🔄</Text>
-            <Text style={styles.statusTitle}>Conectando...</Text>
-            <Text style={styles.statusSub}>Estableciendo canal de audio</Text>
-          </View>
+          <Text style={styles.stateSub}>Estableciendo canal de audio...</Text>
         )}
 
         {callState === CALL_STATE.CONNECTED && (
-          <View style={styles.statusBox}>
-            <Text style={styles.statusEmoji}>🎧</Text>
-            <Text style={styles.statusTitle}>En llamada</Text>
-            <Text style={styles.statusSub}>
-              {isMuted ? '🔇 Micrófono apagado' : '🎤 Micrófono activo'}
-            </Text>
-            {/* RTCView invisible — solo para activar el stream de audio remoto */}
-            {remoteStream && (
-              <RTCView
-                streamURL={remoteStream.toURL()}
-                style={{ width: 0, height: 0 }}
-              />
-            )}
-          </View>
+          <Text style={styles.stateSub}>
+            {isMuted ? '🔇 Micrófono silenciado' : '🎤 Micrófono activo'}
+          </Text>
+        )}
+
+        {callState === CALL_STATE.RECONNECTING && (
+          <Text style={styles.stateSub}>
+            Señal perdida, reconectando...{'\n'}
+            El audio volverá automáticamente
+          </Text>
+        )}
+
+        {/* Stream remoto invisible — activa el audio */}
+        {remoteStream && (
+          <RTCView streamURL={remoteStream.toURL()} style={{ width: 0, height: 0 }} />
         )}
       </View>
 
-      {/* Chat */}
+      {/* ── CHAT ───────────────────────────────────────────────────────────── */}
       {showChat && (
         <View style={styles.chatContainer}>
           <FlatList
@@ -264,13 +320,13 @@ export default function CallScreen({ route, navigation }) {
             data={messages}
             keyExtractor={(item) => item.id}
             onContentSizeChange={() => chatRef.current?.scrollToEnd()}
+            ListEmptyComponent={
+              <Text style={styles.chatEmpty}>
+                Envía un mensaje a tu pareja 👇
+              </Text>
+            }
             renderItem={({ item }) => (
-              <View
-                style={[
-                  styles.bubble,
-                  item.isMe ? styles.bubbleMe : styles.bubblePeer,
-                ]}
-              >
+              <View style={[styles.bubble, item.isMe ? styles.bubbleMe : styles.bubblePeer]}>
                 {!item.isMe && (
                   <Text style={styles.bubbleName}>{item.senderName}</Text>
                 )}
@@ -278,17 +334,18 @@ export default function CallScreen({ route, navigation }) {
               </View>
             )}
             style={styles.chatList}
-            contentContainerStyle={{ paddingVertical: 8 }}
+            contentContainerStyle={{ paddingVertical: 8, flexGrow: 1 }}
           />
           <View style={styles.chatInputRow}>
             <TextInput
               style={styles.chatInput}
-              placeholder="Escribe..."
+              placeholder="Escribe un mensaje..."
               placeholderTextColor="#555"
               value={chatInput}
               onChangeText={setChatInput}
               onSubmitEditing={sendMessage}
               returnKeyType="send"
+              blurOnSubmit={false}
             />
             <TouchableOpacity style={styles.sendBtn} onPress={sendMessage}>
               <Text style={styles.sendBtnText}>➤</Text>
@@ -297,11 +354,11 @@ export default function CallScreen({ route, navigation }) {
         </View>
       )}
 
-      {/* Controles */}
+      {/* ── CONTROLES ──────────────────────────────────────────────────────── */}
       <View style={styles.controls}>
         {/* Mute */}
         <TouchableOpacity
-          style={[styles.controlBtn, isMuted && styles.controlBtnActive]}
+          style={[styles.controlBtn, isMuted && styles.controlBtnMuted]}
           onPress={toggleMute}
         >
           <Text style={styles.controlIcon}>{isMuted ? '🔇' : '🎤'}</Text>
@@ -309,16 +366,23 @@ export default function CallScreen({ route, navigation }) {
         </TouchableOpacity>
 
         {/* Colgar */}
-        <TouchableOpacity style={styles.hangupBtn} onPress={hangUp}>
+        <TouchableOpacity style={styles.hangupBtn} onPress={doHangUp}>
           <Text style={styles.hangupIcon}>📵</Text>
         </TouchableOpacity>
 
-        {/* Chat */}
+        {/* Chat con badge de no leídos */}
         <TouchableOpacity
-          style={[styles.controlBtn, showChat && styles.controlBtnActive]}
+          style={[styles.controlBtn, showChat && styles.controlBtnChatOpen]}
           onPress={() => setShowChat((v) => !v)}
         >
-          <Text style={styles.controlIcon}>💬</Text>
+          <View>
+            <Text style={styles.controlIcon}>💬</Text>
+            {unreadCount > 0 && (
+              <View style={styles.badge}>
+                <Text style={styles.badgeText}>{unreadCount}</Text>
+              </View>
+            )}
+          </View>
           <Text style={styles.controlLabel}>Chat</Text>
         </TouchableOpacity>
       </View>
@@ -326,6 +390,7 @@ export default function CallScreen({ route, navigation }) {
   );
 }
 
+// ── Estilos ───────────────────────────────────────────────────────────────────
 const styles = StyleSheet.create({
   container: {
     flex: 1,
@@ -333,7 +398,7 @@ const styles = StyleSheet.create({
   },
   header: {
     alignItems: 'center',
-    paddingTop: 56,
+    paddingTop: Platform.OS === 'ios' ? 56 : 40,
     paddingBottom: 16,
     borderBottomWidth: 1,
     borderBottomColor: '#1a1a1a',
@@ -349,31 +414,28 @@ const styles = StyleSheet.create({
     fontSize: 15,
     marginTop: 6,
   },
-  connectionInfo: {
-    color: '#facc15',
+  duration: {
+    color: '#666',
     fontSize: 13,
     marginTop: 4,
+    fontVariant: ['tabular-nums'],
   },
   callVisual: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  statusBox: {
-    alignItems: 'center',
     paddingHorizontal: 32,
   },
-  statusEmoji: {
-    fontSize: 72,
-    marginBottom: 16,
+  stateEmoji: {
+    fontSize: 80,
+    marginBottom: 20,
   },
-  statusTitle: {
-    color: '#fff',
-    fontSize: 26,
-    fontWeight: '700',
-    marginBottom: 8,
+  stateTitle: {
+    fontSize: 28,
+    fontWeight: '800',
+    marginBottom: 10,
   },
-  statusSub: {
+  stateSub: {
     color: '#888',
     fontSize: 15,
     textAlign: 'center',
@@ -385,13 +447,13 @@ const styles = StyleSheet.create({
     letterSpacing: 2,
   },
   copyBtn: {
-    marginTop: 20,
+    marginTop: 24,
     backgroundColor: '#1a3a2a',
     borderWidth: 1,
     borderColor: '#4ade80',
-    borderRadius: 10,
-    paddingVertical: 10,
-    paddingHorizontal: 24,
+    borderRadius: 12,
+    paddingVertical: 12,
+    paddingHorizontal: 28,
   },
   copyBtnText: {
     color: '#4ade80',
@@ -399,7 +461,7 @@ const styles = StyleSheet.create({
     fontSize: 15,
   },
   chatContainer: {
-    height: 260,
+    height: 280,
     borderTopWidth: 1,
     borderTopColor: '#2a2a2a',
     backgroundColor: '#111',
@@ -408,11 +470,17 @@ const styles = StyleSheet.create({
     flex: 1,
     paddingHorizontal: 12,
   },
+  chatEmpty: {
+    color: '#555',
+    textAlign: 'center',
+    marginTop: 40,
+    fontSize: 14,
+  },
   bubble: {
-    maxWidth: '80%',
-    borderRadius: 12,
-    paddingVertical: 8,
-    paddingHorizontal: 12,
+    maxWidth: '82%',
+    borderRadius: 14,
+    paddingVertical: 9,
+    paddingHorizontal: 14,
     marginVertical: 4,
   },
   bubbleMe: {
@@ -420,7 +488,7 @@ const styles = StyleSheet.create({
     alignSelf: 'flex-end',
   },
   bubblePeer: {
-    backgroundColor: '#1a1a1a',
+    backgroundColor: '#1e1e1e',
     alignSelf: 'flex-start',
     borderWidth: 1,
     borderColor: '#2a2a2a',
@@ -434,6 +502,7 @@ const styles = StyleSheet.create({
   bubbleText: {
     color: '#fff',
     fontSize: 15,
+    lineHeight: 20,
   },
   chatInputRow: {
     flexDirection: 'row',
@@ -445,18 +514,18 @@ const styles = StyleSheet.create({
   chatInput: {
     flex: 1,
     backgroundColor: '#0f0f0f',
-    borderRadius: 20,
+    borderRadius: 22,
     borderWidth: 1,
     borderColor: '#333',
     color: '#fff',
     paddingHorizontal: 16,
-    paddingVertical: 8,
+    paddingVertical: 9,
     fontSize: 15,
   },
   sendBtn: {
     backgroundColor: '#2563eb',
-    borderRadius: 20,
-    paddingHorizontal: 16,
+    borderRadius: 22,
+    paddingHorizontal: 18,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -469,7 +538,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-around',
     alignItems: 'center',
     paddingVertical: 24,
-    paddingBottom: Platform.OS === 'ios' ? 40 : 24,
+    paddingBottom: Platform.OS === 'ios' ? 44 : 24,
     borderTopWidth: 1,
     borderTopColor: '#1a1a1a',
   },
@@ -477,35 +546,62 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: '#1a1a1a',
     borderRadius: 50,
-    width: 70,
-    height: 70,
+    width: 72,
+    height: 72,
     justifyContent: 'center',
     borderWidth: 1,
     borderColor: '#2a2a2a',
   },
-  controlBtnActive: {
+  controlBtnMuted: {
+    backgroundColor: '#2d1515',
+    borderColor: '#ef4444',
+  },
+  controlBtnChatOpen: {
     backgroundColor: '#1e3a5f',
     borderColor: '#2563eb',
   },
   controlIcon: {
-    fontSize: 24,
+    fontSize: 26,
+    textAlign: 'center',
   },
   controlLabel: {
-    color: '#888',
+    color: '#666',
     fontSize: 10,
     marginTop: 2,
   },
   hangupBtn: {
     backgroundColor: '#7f1d1d',
     borderRadius: 50,
-    width: 80,
-    height: 80,
+    width: 82,
+    height: 82,
     alignItems: 'center',
     justifyContent: 'center',
-    borderWidth: 1,
+    borderWidth: 2,
     borderColor: '#ef4444',
+    shadowColor: '#ef4444',
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.4,
+    shadowRadius: 8,
+    elevation: 8,
   },
   hangupIcon: {
-    fontSize: 32,
+    fontSize: 34,
+  },
+  badge: {
+    position: 'absolute',
+    top: -4,
+    right: -8,
+    backgroundColor: '#ef4444',
+    borderRadius: 10,
+    minWidth: 18,
+    height: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 4,
+  },
+  badgeText: {
+    color: '#fff',
+    fontSize: 11,
+    fontWeight: '800',
   },
 });
