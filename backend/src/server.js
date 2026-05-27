@@ -54,6 +54,18 @@ app.post('/room/create', (_req, res) => {
   res.json({ code });
 });
 
+// ── REST: asegurar sala con código específico (contactos) ─────────────────────
+// Si la sala ya existe, no hace nada. Si no, la crea.
+app.post('/room/ensure', (req, res) => {
+  const code = req.body?.code?.toUpperCase().trim();
+  if (!code) return res.status(400).json({ error: 'code requerido' });
+  if (!rooms[code]) {
+    rooms[code] = { users: [] };
+    console.log(`[room] asegurada con código fijo: ${code}`);
+  }
+  res.json({ code });
+});
+
 // ── WebSocket: señalización WebRTC ────────────────────────────────────────────
 io.on('connection', (socket) => {
   console.log(`[socket] conectado: ${socket.id}`);
@@ -81,10 +93,11 @@ io.on('connection', (socket) => {
 
     console.log(`[room] ${user.name} (${socket.id}) se unió a ${code}`);
 
-    // Confirmar al que se unió
+    // Confirmar al que se unió — isCreator=true si es el primero en la sala
     socket.emit('room-joined', {
       roomCode: code,
       userId: user.id,
+      isCreator: rooms[code].users.length === 1,
       users: getRoomUsers(code).map((u) => ({ id: u.id, name: u.name })),
     });
 

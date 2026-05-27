@@ -48,6 +48,17 @@ export async function createRoom() {
   return data.code; // string de 6 letras
 }
 
+// Asegura que exista una sala con un código específico (para contactos guardados)
+export async function ensureRoom(code) {
+  const res = await fetch(`${SERVER_URL}/room/ensure`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code }),
+  });
+  const data = await res.json();
+  return data.code;
+}
+
 export function joinRoom(roomCode, userName) {
   const s = getSocket();
   s.emit('join-room', { roomCode, userName });
